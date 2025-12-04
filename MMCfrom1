@@ -1,0 +1,245 @@
+# mmc_scraper_public.py
+"""
+MMC Specialist Scraper (resumable) with:
+- SQLite incremental storage
+- Checkpointing
+- Modular scraping
+- Auto-resume from last successful MMC number
+- Safe for public sharing (no personal/local paths)
+"""
+
+import os
+import time
+import random
+import sqlite3
+from datetime import datetime
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait, Select
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.chrome.service import Service
+from webdriver_manager.chrome import ChromeDriverManager
+from tqdm import tqdm
+import ctypes
+
+# =========================
+# USER CONFIG
+# =========================
+# SQLite database file (relative path)
+DB_FILE = "MMC_Data.db"
+
+# Public MMC portal URL
+URL = "https://merits.mmc.gov.my/search"
+
+# Scraping parameters
+WAIT_SHORT = 5
+WAIT_LONG = 12
+FULL_REG_RETRY = 3
+RANDOM_SLEEP_MIN = 0.1
+RANDOM_SLEEP_MAX = 0.3
+
+START_MMC = 39001
+END_MMC = 50000  # Example range
+
+# Prevent Windows sleep
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+try:
+    ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+except Exception:
+    pass
+
+# =========================
+# DATABASE FUNCTIONS
+# =========================
+def init_db(db_file):
+    conn = sqlite3.connect(db_file)
+    cursor = conn.cursor()
+    # Base columns
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS mmc_data (
+            mmc_number TEXT PRIMARY KEY,
+            status TEXT,
+            processed BOOLEAN,
+            full_name TEXT,
+            qualification TEXT,
+            graduated_of TEXT,
+            provisional_reg_num TEXT,
+            date_provisional_reg TEXT,
+            full_reg_num TEXT,
+            date_full_reg TEXT
+        )
+    """)
+    conn.commit()
+    return conn
+
+def get_last_processed(conn):
+    cursor = conn.cursor()
+    cursor.execute("SELECT mmc_number FROM mmc_data ORDER BY mmc_number DESC LIMIT 1")
+    result = cursor.fetchone()
+    if result:
+        return int(result[0])
+    return None
+
+def insert_record(conn, record):
+    cursor = conn.cursor()
+    keys = ', '.join(record.keys())
+    placeholders = ', '.join('?' * len(record))
+    sql = f"INSERT OR REPLACE INTO mmc_data ({keys}) VALUES ({placeholders})"
+    cursor.execute(sql, tuple(record.values()))
+    conn.commit()
+
+# =========================
+# SELENIUM HELPERS
+# =========================
+def init_driver():
+    options = webdriver.ChromeOptions()
+    options.add_argument("--window-size=1400,1000")
+    options.add_experimental_option('excludeSwitches', ['enable-automation'])
+    options.add_experimental_option('useAutomationExtension', False)
+    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+    driver.set_page_load_timeout(30)
+    return driver
+
+def cleanup_overlays(driver):
+    try:
+        driver.execute_script("""
+            const sel = ['.modal-backdrop', '.overlay', '.loading', '.spinner', '.cookie-banner', '.toast'];
+            sel.forEach(s => document.querySelectorAll(s).forEach(e => { try { e.style.display='none'; } catch(e){} }));""")
+    except Exception:
+        pass
+    time.sleep(0.05)
+
+def safe_click(driver, elem, retries=3):
+    for _ in range(retries):
+        try:
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", elem)
+            driver.execute_script("arguments[0].click();", elem)
+            return True
+        except Exception:
+            time.sleep(0.05)
+    try:
+        elem.click()
+        return True
+    except Exception:
+        return False
+
+# =========================
+# SCRAPING FUNCTION
+# =========================
+def scrape_mmc(mmc_number, driver):
+    record = {"mmc_number": str(mmc_number), "status": "Not Processed", "processed": True}
+    wait_short = WebDriverWait(driver, WAIT_SHORT)
+    wait_long = WebDriverWait(driver, WAIT_LONG)
+
+    try:
+        cleanup_overlays(driver)
+
+        # Full Registration selection
+        for attempt in range(FULL_REG_RETRY):
+            try:
+                dropdown = wait_long.until(EC.element_to_be_clickable((By.ID, "tindakanSiasatan")))
+                Select(dropdown).select_by_visible_text("Full Registration")
+                mmc_input = wait_long.until(
+                    EC.presence_of_element_located((By.XPATH, "//input[@placeholder='Enter MMC'] | //input[@id='full']"))
+                )
+                driver.execute_script("arguments[0].removeAttribute('disabled');", mmc_input)
+                break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            record["status"] = "Dropdown/input not ready"
+            return record
+
+        mmc_input.clear()
+        mmc_input.send_keys(str(mmc_number))
+        search_btn = driver.find_element(By.XPATH, "//button[contains(@class,'btn-submit')]")
+        safe_click(driver, search_btn)
+        wait_short.until(EC.presence_of_element_located((By.XPATH, "//table[contains(@class,'table')]//tbody/tr")))
+        time.sleep(0.3)
+
+        # Click magnifier / details
+        try:
+            row = driver.find_element(By.XPATH, "//table[contains(@class,'table')]//tbody/tr[1]")
+            details_td = row.find_element(By.XPATH, "./td[last()]")
+            candidates = details_td.find_elements(By.XPATH, ".//i | .//button | .//a")
+            if not any(safe_click(driver, c) for c in candidates):
+                raise Exception("Could not click magnifier")
+        except Exception as e:
+            record["status"] = f"No Match / Error: {e}"
+            return record
+
+        time.sleep(0.5)
+
+        # Extract Practitioner Info
+        try:
+            fieldset = wait_long.until(
+                EC.visibility_of_element_located(
+                    (By.XPATH, "//fieldset[legend[text()='Practitioner Information']]")
+                )
+            )
+            time.sleep(0.3)
+            info_rows = fieldset.find_elements(By.XPATH, ".//div[contains(@class,'form-group')]")
+            for r in info_rows:
+                try:
+                    label = r.find_element(By.TAG_NAME, "label").text.strip().lower().replace(" ", "_")
+                    value = r.find_element(By.CSS_SELECTOR, "div.col-sm-6").text.strip()
+                    record[label] = value
+                except Exception:
+                    continue
+
+            # APC table parsing (optional)
+            apc_rows = fieldset.find_elements(By.XPATH, ".//table/tbody/tr")
+            for r in apc_rows:
+                cells = r.find_elements(By.TAG_NAME, "td")
+                if len(cells) < 5:
+                    continue
+                year = cells[1].text.strip()
+                if year.isdigit():
+                    col = f"apc_{year}"
+                    record[col] = f"{cells[2].text.strip()} | {cells[3].text.strip()} | {cells[4].text.strip()}"
+
+            record["status"] = "Found"
+        except Exception as e:
+            record["status"] = f"Parse error: {e}"
+
+        # Close modal
+        try:
+            close_btn = driver.find_element(By.XPATH, "//button[contains(text(),'Close') or @data-bs-dismiss='modal']")
+            safe_click(driver, close_btn)
+        except Exception:
+            pass
+
+    except Exception as e:
+        record["status"] = f"Unhandled: {e}"
+
+    time.sleep(random.uniform(RANDOM_SLEEP_MIN, RANDOM_SLEEP_MAX))
+    return record
+
+# =========================
+# MAIN PROCESS
+# =========================
+def run_scraper():
+    conn = init_db(DB_FILE)
+    last_mmc = get_last_processed(conn)
+    start_mmc = last_mmc + 1 if last_mmc else START_MMC
+    mmc_numbers = list(range(start_mmc, END_MMC + 1))
+
+    driver = init_driver()
+    driver.get(URL)
+    time.sleep(1)
+
+    pbar = tqdm(total=len(mmc_numbers), ncols=120, bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}] {postfix}')
+    for mmc in mmc_numbers:
+        record = scrape_mmc(mmc, driver)
+        insert_record(conn, record)
+        pbar.set_postfix_str(record["status"])
+        pbar.update(1)
+
+    driver.quit()
+    conn.close()
+    print("\n✅ MMC scraping complete. Data saved in SQLite:", DB_FILE)
+
+
+if __name__ == "__main__":
+    run_scraper()
